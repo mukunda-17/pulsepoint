@@ -1,0 +1,31 @@
+# VERDICT ignores
+data/re2_ss/
+data/parquet/
+data/labels/
+data/anomalies/
+data/drain3/
+data/ledger/
+data/ledger_*/
+data/transcripts/
+data/cache/
+data/demo/
+data/reports/
+data/harden_timings.json
+.env
+__pycache__/
+*.py[cod]
+data/*.parquet
+
+# tooling
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+.DS_Store
+data/transcripts/
+data/reports/
+data/cache/
+data/demo/
