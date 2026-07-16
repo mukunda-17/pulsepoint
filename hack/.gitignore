@@ -1,0 +1,19 @@
+# Python
+backend/.venv/
+log_generator/.venv/
+__pycache__/
+*.pyc
+backend/.env
+log_generator/.env
+.env
+
+# Generated logs
+log_generator/logs/*.log
+
+# Node
+frontend/node_modules/
+frontend/dist/
+
+# Misc
+.DS_Store
+__MACOSX/
