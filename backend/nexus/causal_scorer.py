@@ -292,7 +292,34 @@ class CausalScorer:
             ).keys()  # backward BFS (dependencies / potential root causes)
         subgraph = G.subgraph(union of all neighbourhoods)
         """
-        pass
+        # Collect neighbourhood nodes via BFS in both directions.
+        # O(k * (V + E)) — k is small (default 2), so this is cheap in practice.
+        neighbourhood: set[str] = set()
+        for node in anomalous_nodes:
+            if node not in self._topology:
+                logger.warning(
+                    "anomalous node '%s' not found in topology — skipping.", node
+                )
+                continue
+            # Forward BFS: nodes that depend on `node` (downstream victims)
+            forward_reach = nx.single_source_shortest_path_length(
+                self._topology, node, cutoff=BLAST_RADIUS_K
+            )
+            # Backward BFS on reversed graph: upstream dependencies (candidate causes)
+            backward_reach = nx.single_source_shortest_path_length(
+                self._reversed_topology, node, cutoff=BLAST_RADIUS_K
+            )
+            neighbourhood.update(forward_reach.keys())
+            neighbourhood.update(backward_reach.keys())
+
+        subgraph: nx.DiGraph = self._topology.subgraph(neighbourhood).copy()
+
+        # Attach business-impact metadata: downstream reachability count.
+        for n in subgraph.nodes:
+            subgraph.nodes[n]["downstream_count"] = len(
+                nx.descendants(subgraph, n)
+            )
+        return subgraph
 
     def _reverse_temporal_walk(
         self,
@@ -345,7 +372,60 @@ class CausalScorer:
                     mark node as temporally valid
         return sorted valid nodes by node_first_ts ascending
         """
-        pass
+        # Build first-anomaly timestamp map per component.
+        node_first_ts: dict[str, float] = {}
+        for event in events:
+            ts = event.timestamp.timestamp()   # convert datetime → epoch float
+            if event.component_id not in node_first_ts:
+                node_first_ts[event.component_id] = ts
+            else:
+                node_first_ts[event.component_id] = min(node_first_ts[event.component_id], ts)
+
+        valid_nodes: set[str] = set()
+
+        # Phase A: nodes WITH a direct anomaly event — standard temporal check.
+        # A node qualifies if it appeared before (or within clock-skew of)
+        # at least one reachable downstream node with an anomaly event.
+        # We look transitively, not just at direct successors, so that
+        # intermediate "dark" hops don't break the causal chain.
+        for node in incident_graph.nodes:
+            if node not in node_first_ts:
+                continue  # handled in Phase B below
+            node_ts = node_first_ts[node]
+            # Check all transitive descendants, not just direct successors.
+            for descendant in nx.descendants(incident_graph, node):
+                if descendant not in node_first_ts:
+                    continue
+                if node_ts <= node_first_ts[descendant] + CLOCK_SKEW_TOLERANCE_S:
+                    valid_nodes.add(node)
+                    break
+
+        # Phase B: upstream ancestor nodes WITHOUT a direct event.
+        # These are explicitly included in the blast radius because a root cause
+        # may have triggered cascading anomalies downstream without generating
+        # its own anomaly signal (dark source).  We admit them as candidates if
+        # they have at least one reachable downstream node that HAS an event.
+        # Their "proxy timestamp" is set to the minimum downstream event time
+        # minus the clock-skew tolerance so they rank earliest by convention.
+        proxy_ts: dict[str, float] = {}
+        for node in incident_graph.nodes:
+            if node in node_first_ts:
+                continue  # already handled in Phase A
+            # Collect timestamps of all reachable downstream anomalous nodes.
+            downstream_ts = [
+                node_first_ts[d]
+                for d in nx.descendants(incident_graph, node)
+                if d in node_first_ts
+            ]
+            if downstream_ts:
+                valid_nodes.add(node)
+                proxy_ts[node] = min(downstream_ts) - CLOCK_SKEW_TOLERANCE_S
+
+        # Merge proxy timestamps so the sort below works for all valid nodes.
+        effective_ts = {**node_first_ts, **proxy_ts}
+
+        # Sort ascending by effective timestamp (earliest = most likely root cause).
+        return sorted(valid_nodes, key=lambda n: effective_ts.get(n, float("inf")))
 
     def _test_counterfactual(
         self,
@@ -403,7 +483,29 @@ class CausalScorer:
         drop               = (original_coverage - cf_coverage) / original_coverage
         return drop >= COUNTERFACTUAL_DROP_THRESHOLD
         """
-        pass
+        # Work on a copy — never mutate the caller's incident_graph.
+        G_cf = incident_graph.copy()
+        if candidate_node in G_cf:
+            G_cf.remove_node(candidate_node)
+
+        # All nodes that had anomalies in the original incident subgraph.
+        anomalous_nodes_in_graph = [
+            n for n in incident_graph.nodes
+            if incident_graph.nodes[n].get("anomalous", False)
+        ]
+
+        if not anomalous_nodes_in_graph:
+            # Fall back: treat every node in the subgraph as a potential symptom.
+            anomalous_nodes_in_graph = list(incident_graph.nodes)
+
+        original_coverage = self._compute_coverage(incident_graph, anomalous_nodes_in_graph)
+        cf_coverage       = self._compute_coverage(G_cf,           anomalous_nodes_in_graph)
+
+        if original_coverage == 0.0:
+            return False  # nothing was explained originally — treat as non-causal
+
+        drop = (original_coverage - cf_coverage) / original_coverage
+        return drop >= COUNTERFACTUAL_DROP_THRESHOLD
 
     def _compute_coverage(
         self,
@@ -432,7 +534,17 @@ class CausalScorer:
             1.0 = all anomalous nodes are reachable in this graph.
             0.0 = no anomalous nodes are reachable.
         """
-        pass
+        if not anomalous_nodes:
+            return 0.0
+        # A node is "explained" if it is reachable from any node in the graph
+        # via directed edges (i.e. it lies downstream of some graph node).
+        # We compute the full reachability set in O(V + E) using descendants().
+        reachable: set[str] = set(graph.nodes)   # a node reaches itself
+        for n in graph.nodes:
+            reachable.update(nx.descendants(graph, n))
+
+        explained = sum(1 for n in anomalous_nodes if n in reachable)
+        return explained / len(anomalous_nodes)
 
     def _compute_pagerank_scores(
         self,
@@ -455,12 +567,42 @@ class CausalScorer:
             Anomalous nodes used as personalisation seeds.
 
         Returns
-        -------
         dict[str, float]
             Mapping of component_id → PageRank score (higher = more likely
             to be upstream cause).
         """
-        pass
+        reversed_subgraph = incident_graph.reverse(copy=True)
+
+        # Build a uniform personalisation vector seeded from anomalous nodes.
+        # Energy flows from symptom nodes upstream toward the root cause.
+        num_nodes = reversed_subgraph.number_of_nodes()
+        if num_nodes == 0:
+            return {}
+
+        personalization: dict[str, float] | None = None
+        if seed_nodes:
+            seed_set = set(seed_nodes) & set(reversed_subgraph.nodes)
+            if seed_set:
+                weight = 1.0 / len(seed_set)
+                personalization = {
+                    n: (weight if n in seed_set else 0.0)
+                    for n in reversed_subgraph.nodes
+                }
+
+        try:
+            scores: dict[str, float] = nx.pagerank(
+                reversed_subgraph,
+                alpha=0.85,
+                personalization=personalization,
+                max_iter=200,
+                tol=1e-6,
+            )
+        except nx.PowerIterationFailedConvergence:
+            logger.warning("PageRank failed to converge; falling back to uniform scores.")
+            uniform = 1.0 / num_nodes
+            scores = {n: uniform for n in reversed_subgraph.nodes}
+
+        return scores
 
     # ------------------------------------------------------------------
     # Public API
@@ -548,21 +690,144 @@ class CausalScorer:
             incident_graph, seed_nodes=anomalous_nodes
         )
 
-        for candidate in candidate_nodes:
-            # Placeholder composite score — implement w1-w5 formula here.
-            composite_score: float = 0.0
+        # Pre-build event lookups used across the scoring loop.
+        # node → list[Event]
+        node_events: dict[str, list[Event]] = {}
+        for ev in anomalous_events:
+            node_events.setdefault(ev.component_id, []).append(ev)
 
-            # Counterfactual penalty
+        # node → earliest anomaly epoch
+        node_first_ts: dict[str, float] = {
+            node: min(e.timestamp.timestamp() for e in evs)
+            for node, evs in node_events.items()
+        }
+
+        # Build effective_ts: adds proxy timestamps for upstream candidate nodes
+        # that have no direct anomaly event (dark sources).  Their proxy is set
+        # to (minimum downstream anomalous node timestamp - clock_skew_tolerance)
+        # so precedence scoring ranks them correctly as potential root causes.
+        effective_ts: dict[str, float] = dict(node_first_ts)
+        for node in incident_graph.nodes:
+            if node in effective_ts:
+                continue
+            downstream_ts = [
+                node_first_ts[d]
+                for d in nx.descendants(incident_graph, node)
+                if d in node_first_ts
+            ]
+            if downstream_ts:
+                effective_ts[node] = min(downstream_ts) - CLOCK_SKEW_TOLERANCE_S
+
+        # Mark anomalous nodes in the incident subgraph for counterfactual use.
+        for node in incident_graph.nodes:
+            incident_graph.nodes[node]["anomalous"] = node in node_events
+
+        total_anomalous = len(anomalous_nodes)
+
+        for candidate in candidate_nodes:
+            # ── w1: Coverage ─────────────────────────────────────────────────
+            # Fraction of anomalous nodes within the candidate's reachable set.
+            reachable_from_candidate = {candidate} | nx.descendants(incident_graph, candidate)
+            explained_nodes = [n for n in anomalous_nodes if n in reachable_from_candidate]
+            coverage_score: float = (
+                len(explained_nodes) / total_anomalous if total_anomalous > 0 else 0.0
+            )
+
+            # ── w2: Topology Consistency (precision fix) ──────────────────────
+            # |E(S)| / |R(S)|  — penalise large blame radii with few explanations.
+            r_s_size = len(reachable_from_candidate)
+            topo_consistency_score: float = (
+                len(explained_nodes) / r_s_size if r_s_size > 0 else 0.0
+            )
+
+            # ── w3: Temporal Precedence ───────────────────────────────────────
+            # Fraction of anomalous nodes that appeared at or after the candidate.
+            # Uses effective_ts so dark ancestors (no direct event) also score
+            # correctly via their proxy timestamp derived in Phase B of the walk.
+            cand_ts = effective_ts.get(candidate, float("inf"))
+            preceded_count = sum(
+                1 for n in anomalous_nodes
+                if n in node_first_ts and node_first_ts[n] >= cand_ts
+            )
+            precedence_score: float = (
+                preceded_count / total_anomalous if total_anomalous > 0 else 0.0
+            )
+
+            # ── w4: Cross-modality Corroboration ─────────────────────────────
+            # Fraction of distinct event sources that reported this candidate.
+            candidate_sources: set[str] = {
+                e.source.value for e in node_events.get(candidate, [])
+            }
+            all_source_types = {s.value for s in EventSource}
+            corroboration_score: float = (
+                len(candidate_sources) / len(all_source_types)
+                if all_source_types
+                else 0.0
+            )
+
+            # ── w5: Personalised PageRank ─────────────────────────────────────
+            raw_pr = pagerank_scores.get(candidate, 0.0)
+            # Normalise PageRank by the max score in the subgraph so it stays
+            # in [0, 1] and is comparable across incidents of different sizes.
+            max_pr = max(pagerank_scores.values()) if pagerank_scores else 1.0
+            pagerank_score_norm: float = raw_pr / max_pr if max_pr > 0 else 0.0
+
+            # ── Composite score (Arithmetic Contract) ─────────────────────────
+            # Weights sum to 1.0 (W_COVERAGE + W_TOPO_CONSISTENCY + W_PRECEDENCE
+            # + W_CORROBORATION + W_PAGERANK = 1.0 — verified at module load).
+            composite_score: float = (
+                W_COVERAGE          * coverage_score
+                + W_TOPO_CONSISTENCY  * topo_consistency_score
+                + W_PRECEDENCE        * precedence_score
+                + W_CORROBORATION     * corroboration_score
+                + W_PAGERANK          * pagerank_score_norm
+            )
+            composite_score = max(0.0, min(1.0, composite_score))  # clamp safety
+
+            # ── Counterfactual penalty (0.5x for red herrings) ────────────────
             is_causal: bool = self._test_counterfactual(candidate, incident_graph)
             if not is_causal:
-                composite_score *= 0.3  # heavy penalty for red herrings
+                composite_score *= 0.5   # paper spec: 0.5x penalty for redundant suspects
+
+            # ── Evidence path: shortest path from candidate to first symptom ──
+            evidence_path: list[str] = []
+            for symptom in explained_nodes:
+                if symptom == candidate:
+                    evidence_path = [candidate]
+                    break
+                try:
+                    path = nx.shortest_path(incident_graph, candidate, symptom)
+                    if not evidence_path or len(path) < len(evidence_path):
+                        evidence_path = path
+                except nx.NetworkXNoPath:
+                    continue
+
+            # ── Evidence event IDs: all events on nodes in the evidence path ──
+            evidence_event_ids: list[str] = [
+                e.event_id
+                for node in evidence_path
+                for e in node_events.get(node, [])
+            ]
+
+            # ── Missing telemetry detection ───────────────────────────────────
+            predicted_but_missing = [
+                n for n in reachable_from_candidate
+                if n not in node_events and n in incident_graph.nodes
+            ]
+            instr_rec: str | None = None
+            if predicted_but_missing:
+                instr_rec = (
+                    f"Enable telemetry on: {', '.join(sorted(predicted_but_missing)[:5])}"
+                )
 
             hypothesis = Hypothesis(
-                root_cause_id        = candidate,
-                confidence_score     = composite_score,
-                evidence_path        = [],   # populate with path from graph walk
-                evidence_event_ids   = [],   # populate with supporting event_ids
-                counterfactual_passed= is_causal,
+                root_cause_id                 =candidate,
+                confidence_score              =composite_score,
+                evidence_path                 =evidence_path,
+                evidence_event_ids            =evidence_event_ids,
+                counterfactual_passed         =is_causal,
+                missing_telemetry_nodes       =predicted_but_missing,
+                instrumentation_recommendation=instr_rec,
             )
             hypotheses.append(hypothesis)
 

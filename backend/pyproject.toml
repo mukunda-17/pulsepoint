@@ -1,0 +1,35 @@
+[build-system]
+requires      = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name            = "pulsepoint-nexus"
+version         = "0.2.0"
+description     = "VERDICT Neuro-Symbolic Root-Cause Analysis Engine — Nexus Causal Intelligence"
+readme          = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "networkx>=3.2",
+    "pydantic>=2.5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+
+[tool.pytest.ini_options]
+testpaths    = ["tests"]
+addopts      = "-v --tb=short"
+
+[tool.coverage.run]
+source = ["nexus"]
+branch = true
+
+[tool.coverage.report]
+show_missing  = true
+skip_covered  = false
