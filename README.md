@@ -267,6 +267,21 @@ engine, but by refusing to trust either one completely.
 
 ## Bring-up
 
+**Every command in this README runs from `Source Code/`, not the repository root.**
+That directory holds `Makefile`, `pyproject.toml`, `backend/` and `frontend/`; the
+repository root holds only this README and `Documentation/`.
+
+```bash
+cd "Source Code"
+```
+
+You need **Python 3.11+** and **bash** (the gate and demo scripts are shell scripts —
+on Windows use Git Bash or WSL). `uv` is the intended toolchain; see §Setup for the
+`pip` fallback. The frontend additionally needs **Node 18+**. No API key is required
+for any of this — see below.
+
+### The backend
+
 ```bash
 make setup                 # uv venv + editable install
 make golden                # the gate: 364 tests + stage 2-10 end-to-end checks (~5 min, free)
@@ -280,6 +295,46 @@ make warm-cache            # pre-render every demo scenario (do this BEFORE demo
 make harden                # cold-start x3 + kill-network proof + timings
 make bench                 # split -> both modes -> ablations -> eval/results.md
 ```
+
+`make run` is the only long-running command; leave it in its own terminal. It is a
+thin wrapper over `py -m backend.main --host 127.0.0.1 --port 8000` — the `Makefile`
+calls Python as `py`, so override `PY` if that launcher isn't on your PATH
+(`make run PY=python3`). Every module is also runnable on its own without the server
+(rule 7), which is why `make demo-1` works whether or not the API is up: it uses the
+API if it finds one and runs the pipeline in-process otherwise.
+
+### The frontend
+
+React + Vite, in `frontend/`. It renders exactly what the API sends and computes no
+tier of its own, so it needs the backend running — with one exception, below.
+
+```bash
+cd frontend
+npm install
+cp .env.example .env        # VITE_API_BASE=http://localhost:8000 — no trailing slash
+npm run dev                 # http://localhost:5173
+```
+
+With `make run` already serving on port 8000, the defaults in `.env.example` need no
+editing. Then `npm run build` (typechecks, then builds), `npm test` (187 tests against
+fixtures, free), `npm run smoke` (Playwright).
+
+**To run the UI with no backend at all**, use mock mode — `client.ts` serves fixture
+JSON and `stream.ts` replays a recorded SSE sequence, so a scripted run streams to a
+verdict and the chat answers with resolving citations, all with zero network and zero
+spend:
+
+```bash
+VITE_MOCK=1 npm run dev
+```
+
+`client.ts` reads `VITE_MOCK === '1'`, and there is no `.env.mock` file — so the
+variable is what switches modes, in the environment or in your `.env`. A bare
+`--mode mock` looks like it should work and does nothing.
+
+If you use the Claude Code launcher, `.claude/launch.json` predefines all four of
+these as `verdict-api`, `verdict-api-free`, `verdict-frontend` and
+`verdict-frontend-mock`.
 
 ### The API key (optional — everything above works without one)
 
@@ -989,20 +1044,26 @@ frontend/               React + Vite. Console · Incident · Verdict · Agents �
 
 ## Setup
 
-Requires Python 3.11+. Intended toolchain is `uv` + `make`:
+Requires Python 3.11+, and all of it runs from `Source Code/`. Intended toolchain is
+`uv` + `make`:
 
 ```bash
+cd "Source Code"
 make setup      # uv venv + editable install
 make golden     # the self-checking gate — must be green
 make test       # full pytest suite
 ```
 
-On a machine without `uv`/`make` (e.g. Windows with only the `py` launcher):
+On a machine without `uv`/`make` (e.g. Windows with only the `py` launcher), install
+the dependencies directly and call the gate script — it probes for a working
+interpreter, so it does not need `make`:
 
 ```powershell
-py -m pip install pydantic jsonschema pytest networkx polars duckdb pyarrow pandas scikit-learn scipy drain3
-bash scripts/golden.sh          # probes for a working interpreter; runs the whole gate
+py -m pip install -e .           # or: py -m pip install pydantic jsonschema pytest networkx polars duckdb pyarrow pandas scikit-learn scipy drain3
+bash scripts/golden.sh           # runs the whole gate
 ```
+
+See §Bring-up for serving the API, the demo scenarios, and the frontend.
 
 ## Pipeline
 
