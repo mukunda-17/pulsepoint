@@ -1,4 +1,4 @@
-You are building VERDICT, a network-anomaly root-cause assistant.
+You are building Pulse Point, a network-anomaly root-cause assistant.
 
 Rules that apply to every task:
 
