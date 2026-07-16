@@ -10,6 +10,7 @@ import os
 import re
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.schemas import (
@@ -204,30 +205,76 @@ def _build_window(evidence: List[Evidence]) -> IncidentWindow:
     return IncidentWindow(start=times[0], end=times[-1])
 
 
+def _cluster_hints(evidence: List[Evidence]) -> List[dict]:
+    """Per-service ERROR/WARN clusters for UI + investigator hints."""
+    buckets: dict[tuple[str, str], dict] = {}
+    for e in evidence:
+        level = str(e.signal).upper()
+        if level not in ("ERROR", "WARN"):
+            continue
+        key = (e.source, level)
+        if key not in buckets:
+            buckets[key] = {
+                "service": e.source,
+                "level": level,
+                "count": 0,
+                "sample": str(e.value),
+                "evidence_ids": [],
+            }
+        buckets[key]["count"] += 1
+        if len(buckets[key]["evidence_ids"]) < 5:
+            buckets[key]["evidence_ids"].append(e.id)
+    hints = sorted(buckets.values(), key=lambda h: (-h["count"], h["service"]))
+    return hints
+
+
 def _build_meta(evidence: List[Evidence], window: IncidentWindow) -> dict:
-    error_count = sum(1 for e in evidence if str(e.signal).upper() == "ERROR" or e.signal == "error")
-    warn_count = sum(1 for e in evidence if str(e.signal).upper() == "WARN" or e.signal == "warn")
-    services = sorted({e.source for e in evidence})
-    summary = (
-        f"Live Splunk application logs from {window.start} to {window.end}. "
-        f"{len(evidence)} events across {len(services)} services "
-        f"({error_count} ERROR, {warn_count} WARN)."
+    error_count = sum(
+        1 for e in evidence if str(e.signal).upper() == "ERROR" or e.signal == "error"
     )
-    if error_count:
-        sample_errors = [
-            f"{e.source}: {e.value}"
-            for e in evidence
-            if str(e.signal).lower() == "error"
-        ][:3]
-        if sample_errors:
-            summary += " Sample errors: " + "; ".join(sample_errors) + "."
+    warn_count = sum(
+        1 for e in evidence if str(e.signal).upper() == "WARN" or e.signal == "warn"
+    )
+    services = sorted({e.source for e in evidence})
+    hints = _cluster_hints(evidence)
+
+    if error_count >= 40:
+        severity = "SEV-1"
+    elif error_count >= 8:
+        severity = "SEV-2"
+    elif error_count > 0 or warn_count >= 10:
+        severity = "SEV-3"
+    else:
+        severity = "SEV-4"
+
+    cluster_bits = [
+        f"{h['service']} {h['level']}×{h['count']}" for h in hints[:5]
+    ]
+    summary = (
+        f"Live application logs ({window.start} → {window.end}): "
+        f"{len(evidence)} events, {len(services)} services, "
+        f"{error_count} ERROR / {warn_count} WARN."
+    )
+    if cluster_bits:
+        summary += " Hot clusters: " + "; ".join(cluster_bits) + "."
+    if hints:
+        top = hints[0]
+        summary += (
+            f" Dominant signal: {top['service']} {top['level']} "
+            f"({top['sample']})."
+        )
+
+    title = "Checkout / auth cascade from live logs"
+    if hints:
+        title = f"{hints[0]['service']} {hints[0]['level'].lower()} cascade"
 
     return {
         "id": f"INC-SPLUNK-{window.start[:10].replace('-', '')}",
-        "title": "Live Splunk application-log incident",
+        "title": title,
         "summary": summary,
-        "severity": "SEV-2" if error_count else "SEV-3",
+        "severity": severity,
         "evidence_source": "splunk",
+        "anomaly_hints": hints,
         "evidence_categories": [
             {"key": "logs", "label": "Application logs", "available": True},
             {"key": "topology", "label": "Service topology", "available": True},
@@ -236,6 +283,69 @@ def _build_meta(evidence: List[Evidence], window: IncidentWindow) -> dict:
             {"key": "alerts", "label": "Alerts", "available": False},
         ],
     }
+
+
+def _fallback_log_path() -> Path:
+    env = os.getenv("SPLUNK_FALLBACK_LOG", "").strip()
+    if env:
+        return Path(env)
+    # backend/app -> hack/log_generator/logs/application.log
+    return (
+        Path(__file__).resolve().parents[2]
+        / "log_generator"
+        / "logs"
+        / "application.log"
+    )
+
+
+def _rows_from_local_log(count: int = 200, extra_filter: str = "") -> List[Dict[str, Any]]:
+    """Mirror of HEC-shipped events from the local generator log file.
+
+    Used when Splunk search REST (mgmt :8089) is unreachable from this network.
+    Content matches what was successfully POSTed via HEC.
+    """
+    path = _fallback_log_path()
+    if not path.is_file():
+        return []
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    # Take the newest `count` lines
+    lines = [ln.strip() for ln in lines if ln.strip()][-count:]
+    filt = extra_filter.lower()
+    rows: List[Dict[str, Any]] = []
+    for line in lines:
+        parsed = _parse_raw_line(line)
+        if not parsed:
+            continue
+        if filt:
+            hay = line.lower()
+            # crude filter: require ERROR/WARN tokens if present in filter
+            if "level=error" in filt or "level=warn" in filt:
+                if parsed["level"] not in ("ERROR", "WARN"):
+                    continue
+            # service filter
+            for svc in SERVICES:
+                if f'service="{svc}"' in filt or f'source="{svc}"' in filt:
+                    if parsed["service"] != svc:
+                        continue
+                    break
+            if not any(
+                tok in hay
+                for tok in ("error", "warn", "timeout", "connection", "retry")
+            ) and ("level=error" in filt or "level=warn" in filt):
+                pass  # already filtered by level above
+        rows.append(
+            {
+                "_time": parsed["ts"],
+                "_raw": line,
+                "level": parsed["level"],
+                "service": parsed["service"],
+                "message": parsed["message"],
+                "raw": line,
+                "source": parsed["service"],
+            }
+        )
+    return rows
 
 
 def fetch_logs(
@@ -247,22 +357,34 @@ def fetch_logs(
     index = splunk_client.default_index()
     filt = f" {extra_filter.strip()}" if extra_filter.strip() else ""
     query = f"index={index} sourcetype={SOURCETYPE}{filt} | sort 0 _time | head {count}"
-    rows = splunk_client.search(
-        query,
-        earliest=earliest or _earliest(),
-        latest=latest or _latest(),
-        count=count,
-    )
-    # Indexing delay: one short retry if empty
-    if not rows:
-        time.sleep(3)
-        rows = splunk_client.search(
-            query,
-            earliest=earliest or _earliest(),
-            latest=latest or _latest(),
-            count=count,
-        )
-    return rows
+
+    skip_search = os.getenv("SPLUNK_SKIP_SEARCH", "").lower() in ("1", "true", "yes")
+    if not skip_search:
+        try:
+            rows = splunk_client.search(
+                query,
+                earliest=earliest or _earliest(),
+                latest=latest or _latest(),
+                count=count,
+            )
+            if not rows:
+                time.sleep(2)
+                rows = splunk_client.search(
+                    query,
+                    earliest=earliest or _earliest(),
+                    latest=latest or _latest(),
+                    count=count,
+                )
+            if rows:
+                return rows
+        except Exception as exc:
+            print(
+                f"[evidence_from_splunk] Splunk search unavailable ({exc}); "
+                "using local HEC mirror log"
+            )
+
+    return _rows_from_local_log(count=count, extra_filter=extra_filter)
+
 
 
 def load_case(

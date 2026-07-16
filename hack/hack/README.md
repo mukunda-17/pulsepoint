@@ -93,8 +93,10 @@ No Docker. Three pieces: generate logs → ship via HEC → backend searches Spl
    - **Settings → Data Inputs → HTTP Event Collector → New Token**
      - Enable the token, allow index `app_logs`
      - Copy the **HEC token**
-   - Note your **HEC endpoint** (often `https://http-inputs-<stack>.splunkcloud.com`)
-   - **Settings → Tokens** → create an **authentication token** for REST search (this is *not* the HEC token). Copy it for the backend.
+   - Note your **HEC endpoint**. On many Cloud trials use the stack host on port **8088**:
+     `https://prd-p-<stack>.splunkcloud.com:8088/services/collector/event`
+     (`http-inputs-...` may not resolve; set `SPLUNK_VERIFY_SSL=false` if you hit a self-signed chain).
+   - **Settings → Tokens** → create an **authentication token** for REST search on **:8089** (this is *not* the HEC token). Copy it for the backend.
    - Note your Splunk Cloud host, e.g. `https://prd-p-xxxxx.splunkcloud.com`
 
 ### 2. Log generator (App 1)
@@ -109,7 +111,7 @@ pip install -r requirements.txt
 cp .env.example .env
 # set SPLUNK_HEC_URL, SPLUNK_HEC_TOKEN, SPLUNK_INDEX=app_logs
 
-python log_generator.py
+python -u log_generator.py
 ```
 
 Writes one line every 2 seconds to `logs/application.log` and POSTs the same
@@ -130,9 +132,21 @@ EVIDENCE_SOURCE=splunk
 SPLUNK_HOST=https://YOUR_INSTANCE.splunkcloud.com
 SPLUNK_TOKEN=your_splunk_auth_token_here
 SPLUNK_INDEX=app_logs
+SPLUNK_VERIFY_SSL=false
 SPLUNK_EARLIEST=-15m
 SPLUNK_LATEST=now
 ```
+
+If management port **8089** is blocked from your network (common), keep HEC shipping
+to Splunk for display, and set:
+
+```
+SPLUNK_SKIP_SEARCH=true
+SPLUNK_FALLBACK_LOG=../log_generator/logs/application.log
+```
+
+The courtroom then analyzes the same events that were HEC-shipped (local mirror).
+When you have a working auth token and open :8089, clear `SPLUNK_SKIP_SEARCH` to pull via REST.
 
 Restart the backend, open the UI, and run the case. The courtroom loads recent
 Splunk events as evidence; Defence subpoenas re-query Splunk for ERROR/WARN logs.

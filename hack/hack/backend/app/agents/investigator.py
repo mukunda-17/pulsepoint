@@ -8,7 +8,7 @@ store, so returned evidence is always machine-verifiable).
 
 from __future__ import annotations
 
-from typing import Dict
+from typing import Dict, List, Optional
 
 from app.agents.common import format_evidence, format_topology
 from app.llm import generate_structured
@@ -28,9 +28,29 @@ Rules:
 - Keep each hypothesis to one clear causal statement."""
 
 
-def investigate(ledger: Dict[str, Evidence], topology: Topology, incident_summary: str) -> InvestigatorOutput:
-    user = f"""INCIDENT: {incident_summary}
+def investigate(
+    ledger: Dict[str, Evidence],
+    topology: Topology,
+    incident_summary: str,
+    anomaly_hints: Optional[List[dict]] = None,
+) -> InvestigatorOutput:
+    hints_block = ""
+    if anomaly_hints:
+        lines = []
+        for h in anomaly_hints[:8]:
+            lines.append(
+                f"- {h.get('service')} {h.get('level')} ×{h.get('count')}: "
+                f"{h.get('sample')} (ids: {', '.join(h.get('evidence_ids') or [])})"
+            )
+        hints_block = (
+            "\nPRECOMPUTED LOG CLUSTERS (use these to seed multiple distinct anomalies;\n"
+            "still cite real evidence IDs from the ledger):\n"
+            + "\n".join(lines)
+            + "\n"
+        )
 
+    user = f"""INCIDENT: {incident_summary}
+{hints_block}
 SERVICE TOPOLOGY:
 {format_topology(topology)}
 
@@ -38,7 +58,9 @@ ADMITTED EVIDENCE:
 {format_evidence(ledger)}
 
 Produce the investigator report: a short incident_summary, anomalies (each citing
-real evidence IDs), data_gaps, and exactly three competing hypotheses."""
+real evidence IDs — prefer several anomalies covering different services/clusters
+when the precomputed clusters show multiple hotspots), data_gaps, and exactly
+three competing hypotheses."""
 
     return generate_structured(
         system_prompt=SYSTEM,

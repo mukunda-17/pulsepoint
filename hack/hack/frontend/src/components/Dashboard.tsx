@@ -1,4 +1,5 @@
-import type { CourtState, TrialState } from '../types'
+import { useMemo, useState } from 'react'
+import type { CourtState, Evidence, TrialState } from '../types'
 import {
   formatWindow,
   shortTime,
@@ -10,6 +11,7 @@ import {
   verdictLabel,
 } from './helpers'
 import { VerdictPill } from './ui'
+import { LiveTelemetry } from './LiveTelemetry'
 
 type NavId =
   | 'investigation'
@@ -28,6 +30,8 @@ const NAV: { id: NavId; label: string; icon: string }[] = [
   { id: 'reports', label: 'Reports', icon: '☰' },
 ]
 
+type LevelFilter = 'ALL' | 'ERROR' | 'WARN' | 'INFO'
+
 export function Dashboard({
   state,
   selectedId,
@@ -45,6 +49,8 @@ export function Dashboard({
   nav: NavId
   onNav: (id: NavId) => void
 }) {
+  const [levelFilter, setLevelFilter] = useState<LevelFilter>('ALL')
+
   const selected = selectedId ? state.trials[selectedId] : undefined
   const lead =
     selected ??
@@ -62,7 +68,6 @@ export function Dashboard({
       hypothesisId: id,
     }))
   })
-  // Also show pending requested evidence from defence that isn't granted yet
   const pendingReqs = state.order.flatMap((id) => {
     const t = state.trials[id]
     if (!t?.defence) return []
@@ -101,6 +106,11 @@ export function Dashboard({
       : state.status === 'error'
         ? 'Failed'
         : 'Investigating'
+
+  const filteredEvidence = useMemo(
+    () => filterByLevel(state.evidence, levelFilter),
+    [state.evidence, levelFilter],
+  )
 
   return (
     <div className="dash">
@@ -148,9 +158,7 @@ export function Dashboard({
         <header className="dash-top">
           <div className="dash-top-left">
             <div className="inc-title-row">
-              <h1>
-                Incident #{state.incident?.id ?? '—'}
-              </h1>
+              <h1>Incident #{state.incident?.id ?? '—'}</h1>
               <span className={`status-badge status-${state.status}`}>
                 {statusText}
               </span>
@@ -172,16 +180,8 @@ export function Dashboard({
                       {c.label.slice(0, 1)}
                     </span>
                   ))}
-                {(state.incident?.evidence_categories?.length ?? 0) > 4 && (
-                  <span className="ds-more">
-                    +{(state.incident?.evidence_categories.length ?? 0) - 4}
-                  </span>
-                )}
               </div>
             </div>
-            <button className="btn-outline" type="button">
-              Share Report
-            </button>
             <div className="window-chip">
               {formatWindow(
                 state.incidentWindow?.start,
@@ -197,8 +197,9 @@ export function Dashboard({
 
         <div className="dash-main">
           <div className="dash-center">
-            {(nav === 'investigation' || nav === 'timeline' || nav === 'hypotheses') && (
+            {nav === 'investigation' && (
               <>
+                <LiveTelemetry compact={false} />
                 <div className="stat-row">
                   <StatCard
                     label="Analysis Window"
@@ -214,151 +215,235 @@ export function Dashboard({
                     sub={[...services].slice(0, 3).join(', ') || 'Collecting…'}
                   />
                   <StatCard
-                    label="Alerts"
-                    value={String(alerts || state.anomalies.length || 0)}
-                    sub={`${state.anomalies.length} anomalies flagged`}
+                    label="Anomalies"
+                    value={String(state.anomalies.length || 0)}
+                    sub={`${alerts} alert-type facts`}
                   />
                   <StatCard
                     label="Evidence Items"
                     value={String(state.evidence.length)}
-                    sub={`${leadCounts.support} supporting · ${leadCounts.against} against · ${leadCounts.missing} missing`}
+                    sub={`${leadCounts.support} supporting · ${leadCounts.against} against`}
                   />
                 </div>
 
-                <div className="mid-grid">
-                  <section className="card">
-                    <div className="card-head">
-                      <h2>Timeline of Key Events</h2>
-                      <span className="card-meta">
-                        {state.evidence.length} admitted
-                      </span>
-                    </div>
-                    <ol className="evt-timeline">
-                      {state.evidence.length === 0 && (
-                        <li className="empty">Waiting for telemetry…</li>
-                      )}
-                      {state.evidence.map((e) => (
-                        <li key={e.id} className="evt">
-                          <div className="evt-time">{shortTime(e.timestamp)}</div>
-                          <div className="evt-rail">
-                            <span className="evt-dot" data-type={e.type} />
+                <section className="card overview-card">
+                  <div className="card-head">
+                    <h2>Investigation overview</h2>
+                    <span className="card-meta">
+                      {state.phaseLabel ?? statusText}
+                    </span>
+                  </div>
+                  <div className="overview-body">
+                    <p className="overview-blurb">
+                      {state.investigatorSummary ??
+                        state.incident?.summary ??
+                        'Waiting for investigator…'}
+                    </p>
+                    {lead && (
+                      <div className="lead-box">
+                        <div className="lead-label">Lead hypothesis</div>
+                        <div className="lead-title">{lead.hypothesis.title}</div>
+                        <p className="lead-copy">{lead.hypothesis.statement}</p>
+                        {lead.verdict && (
+                          <div className="lead-verdict">
+                            <VerdictPill verdict={lead.verdict.verdict} />
                           </div>
-                          <div className="evt-body">
-                            <div className="evt-top">
-                              <div>
-                                <div className="evt-title">
-                                  {signalTitle(e.signal)}
-                                </div>
-                                <div className="evt-sub">
-                                  {evidenceValueLine(e)}
-                                </div>
-                              </div>
-                              <div className="evt-tags">
-                                <span className={`tag type-${e.type}`}>
-                                  {typeLabel(e.type)}
-                                </span>
-                                <span className="ok-mark" title="Admitted">
-                                  ✓
-                                </span>
-                              </div>
-                            </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </section>
+
+                <section className="card">
+                  <div className="card-head">
+                    <h2>Detected anomalies</h2>
+                    <span className="card-meta">
+                      {state.anomalies.length} flagged
+                    </span>
+                  </div>
+                  {state.anomalies.length === 0 ? (
+                    <p className="empty pad">
+                      {state.status === 'running'
+                        ? 'Investigator is scanning admitted evidence…'
+                        : 'No anomalies yet.'}
+                    </p>
+                  ) : (
+                    <ul className="anomaly-list">
+                      {state.anomalies.map((a) => (
+                        <li key={a.id} className="anomaly-item">
+                          <div className="anomaly-top">
+                            <code>{a.id}</code>
+                            <span className="tag">{a.service}</span>
+                            <span className="evt-time">
+                              {shortTime(a.timestamp)}
+                            </span>
+                          </div>
+                          <div>{a.description}</div>
+                          <div className="evt-sub">
+                            cites {a.evidence_ids.join(', ') || '—'}
                           </div>
                         </li>
                       ))}
-                    </ol>
-                  </section>
-
-                  <section className="card">
-                    <div className="card-head">
-                      <h2>Top Hypotheses</h2>
-                      <span className="card-meta">
-                        {state.order.length || 0} candidates
-                      </span>
-                    </div>
-                    <div className="hyp-cards">
-                      {state.order.length === 0 && (
-                        <div className="empty pad">
-                          <div className="spinner sm" />
-                          <p>
-                            {state.phaseLabel ??
-                              'Proposing candidate causes… First pass may take 30–60s.'}
-                          </p>
-                        </div>
-                      )}
-                      {state.order.map((id, idx) => {
-                        const t = state.trials[id]
-                        const counts = trialCounts(t)
-                        const conf = trialConfidence(t)
-                        const expanded =
-                          (selectedId ?? lead?.hypothesis.id) === id
-                        const isLead =
-                          t.verdict?.verdict === 'CONFIRMED' ||
-                          t.verdict?.verdict === 'PROBABLE'
-                        return (
-                          <button
-                            key={id}
-                            className={`hyp-card ${expanded ? 'expanded' : ''} ${
-                              t.status
-                            }`}
-                            onClick={() => onSelect(id)}
-                          >
-                            <div className="hyp-card-top">
-                              <div className="hyp-card-title">
-                                <span className="hyp-num">{idx + 1}.</span>
-                                {t.hypothesis.title}
-                              </div>
-                              {t.verdict ? (
-                                <VerdictPill verdict={t.verdict.verdict} />
-                              ) : t.status === 'active' ? (
-                                <span className="live-pill">Analyzing</span>
-                              ) : isLead ? (
-                                <span className="likely-pill">Likely</span>
-                              ) : null}
-                            </div>
-                            <div className="conf-row">
-                              <span>Confidence</span>
-                              <div className="conf-track">
-                                <div
-                                  className="conf-fill"
-                                  style={{ width: `${conf}%` }}
-                                />
-                              </div>
-                              <b>{conf || '—'}%</b>
-                            </div>
-                            <div className="count-boxes">
-                              <div className="cbox support">
-                                <b>{counts.support}</b>
-                                <span>Supporting</span>
-                              </div>
-                              <div className="cbox against">
-                                <b>{counts.against}</b>
-                                <span>Against</span>
-                              </div>
-                              <div className="cbox missing">
-                                <b>{counts.missing}</b>
-                                <span>Missing</span>
-                              </div>
-                            </div>
-                            {expanded && (
-                              <p className="hyp-blurb">
-                                {t.hypothesis.statement}
-                              </p>
-                            )}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </section>
-                </div>
+                    </ul>
+                  )}
+                </section>
               </>
             )}
 
-            {(nav === 'evidence' || nav === 'investigation') && nav === 'evidence' && (
+            {nav === 'timeline' && (
+              <section className="card">
+                <div className="card-head">
+                  <h2>Timeline of Key Events</h2>
+                  <span className="card-meta">
+                    {filteredEvidence.length} shown · {state.evidence.length}{' '}
+                    admitted
+                  </span>
+                </div>
+                <div className="filter-chips">
+                  {(['ALL', 'ERROR', 'WARN', 'INFO'] as LevelFilter[]).map(
+                    (f) => (
+                      <button
+                        key={f}
+                        type="button"
+                        className={`chip ${levelFilter === f ? 'on' : ''}`}
+                        onClick={() => setLevelFilter(f)}
+                      >
+                        {f}
+                      </button>
+                    ),
+                  )}
+                </div>
+                <ol className="evt-timeline">
+                  {filteredEvidence.length === 0 && (
+                    <li className="empty">No events for this filter.</li>
+                  )}
+                  {filteredEvidence.map((e) => (
+                    <li key={e.id} className="evt">
+                      <div className="evt-time">{shortTime(e.timestamp)}</div>
+                      <div className="evt-rail">
+                        <span
+                          className="evt-dot"
+                          data-type={e.signal || e.type}
+                        />
+                      </div>
+                      <div className="evt-body">
+                        <div className="evt-top">
+                          <div>
+                            <div className="evt-title">
+                              {e.source} · {signalTitle(e.signal)}
+                            </div>
+                            <div className="evt-sub">
+                              {evidenceValueLine(e)}
+                            </div>
+                          </div>
+                          <div className="evt-tags">
+                            <span
+                              className={`tag level-${String(e.signal).toLowerCase()}`}
+                            >
+                              {String(e.signal).toUpperCase()}
+                            </span>
+                            <span className={`tag type-${e.type}`}>
+                              {typeLabel(e.type)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              </section>
+            )}
+
+            {nav === 'hypotheses' && (
+              <section className="card">
+                <div className="card-head">
+                  <h2>Competing hypotheses</h2>
+                  <span className="card-meta">
+                    {state.order.length || 0} candidates
+                  </span>
+                </div>
+                <div className="hyp-cards">
+                  {state.order.length === 0 && (
+                    <div className="empty pad">
+                      <div className="spinner sm" />
+                      <p>
+                        {state.phaseLabel ??
+                          'Proposing candidate causes… First pass may take 30–60s.'}
+                      </p>
+                    </div>
+                  )}
+                  {state.order.map((id, idx) => {
+                    const t = state.trials[id]
+                    const counts = trialCounts(t)
+                    const conf = trialConfidence(t)
+                    const expanded =
+                      (selectedId ?? lead?.hypothesis.id) === id
+                    return (
+                      <button
+                        key={id}
+                        className={`hyp-card ${expanded ? 'expanded' : ''} ${
+                          t.status
+                        }`}
+                        onClick={() => onSelect(id)}
+                      >
+                        <div className="hyp-card-top">
+                          <div className="hyp-card-title">
+                            <span className="hyp-num">{idx + 1}.</span>
+                            {t.hypothesis.title}
+                          </div>
+                          {t.verdict ? (
+                            <VerdictPill verdict={t.verdict.verdict} />
+                          ) : t.status === 'active' ? (
+                            <span className="live-pill">Analyzing</span>
+                          ) : null}
+                        </div>
+                        <p className="hyp-blurb">{t.hypothesis.statement}</p>
+                        <div className="conf-row">
+                          <span>Confidence</span>
+                          <div className="conf-track">
+                            <div
+                              className="conf-fill"
+                              style={{ width: `${conf}%` }}
+                            />
+                          </div>
+                          <b>{conf || '—'}%</b>
+                        </div>
+                        <div className="count-boxes">
+                          <div className="cbox support">
+                            <b>{counts.support}</b>
+                            <span>Supporting</span>
+                          </div>
+                          <div className="cbox against">
+                            <b>{counts.against}</b>
+                            <span>Against</span>
+                          </div>
+                          <div className="cbox missing">
+                            <b>{counts.missing}</b>
+                            <span>Missing</span>
+                          </div>
+                        </div>
+                        <div className="evt-sub">
+                          Suspected service: {t.hypothesis.suspected_service}
+                        </div>
+                      </button>
+                    )
+                  })}
+                </div>
+              </section>
+            )}
+
+            {nav === 'evidence' && (
               <section className="card">
                 <div className="card-head">
                   <h2>Evidence Inventory</h2>
+                  <span className="card-meta">
+                    {state.evidence.length} items
+                  </span>
                 </div>
                 <div className="inv-grid">
+                  {state.evidence.length === 0 && (
+                    <p className="empty pad">No evidence admitted yet.</p>
+                  )}
                   {state.evidence.map((e) => (
                     <div key={e.id} className="inv-card">
                       <div className="inv-card-head">
@@ -367,7 +452,9 @@ export function Dashboard({
                           {typeLabel(e.type)}
                         </span>
                       </div>
-                      <div className="evt-title">{signalTitle(e.signal)}</div>
+                      <div className="evt-title">
+                        {e.source} · {signalTitle(e.signal)}
+                      </div>
                       <p>{e.description}</p>
                       <div className="evt-sub">{evidenceValueLine(e)}</div>
                     </div>
@@ -376,7 +463,7 @@ export function Dashboard({
               </section>
             )}
 
-            {(nav === 'requests' || nav === 'investigation') && (
+            {nav === 'requests' && (
               <section className="card requests-card">
                 <div className="card-head">
                   <h2>Additional Evidence Requested</h2>
@@ -384,7 +471,8 @@ export function Dashboard({
                 </div>
                 {requests.length === 0 ? (
                   <p className="empty pad">
-                    No additional evidence requested yet.
+                    No additional evidence requested yet. Defence subpoenas
+                    appear here during trials.
                   </p>
                 ) : (
                   <div className="req-grid">
@@ -399,7 +487,7 @@ export function Dashboard({
                             r.evidence ? 'done' : 'pending'
                           }`}
                         >
-                          {r.evidence ? '✓ Completed' : '⏳ Pending'}
+                          {r.evidence ? 'Completed' : 'Pending'}
                         </div>
                       </div>
                     ))}
@@ -408,68 +496,74 @@ export function Dashboard({
               </section>
             )}
 
-            {(nav === 'reports' ||
-              (nav === 'investigation' && state.comparison.length > 0)) &&
-              state.comparison.length > 0 && (
-                <section className="card">
-                  <div className="card-head">
-                    <h2>Investigation Report</h2>
-                  </div>
-                  {state.remediation && (
-                    <div className="report-body">
-                      <div className="primary-cause">
-                        {state.remediation.primary_cause}
-                      </div>
-                      <div className="report-cols">
-                        <div>
-                          <h4>Causal chain</h4>
-                          <p>{state.remediation.causal_chain.join(' → ')}</p>
+            {nav === 'reports' && (
+              <section className="card">
+                <div className="card-head">
+                  <h2>Investigation Report</h2>
+                </div>
+                {state.comparison.length === 0 ? (
+                  <p className="empty pad">
+                    Report appears after all hypothesis trials finish.
+                  </p>
+                ) : (
+                  <>
+                    {state.remediation && (
+                      <div className="report-body">
+                        <div className="primary-cause">
+                          {state.remediation.primary_cause}
                         </div>
-                        <div>
-                          <h4>Immediate actions</h4>
-                          <ul>
-                            {state.remediation.immediate_remediation.map(
-                              (a, i) => (
-                                <li key={i}>{a}</li>
-                              ),
-                            )}
-                          </ul>
+                        <div className="report-cols">
+                          <div>
+                            <h4>Causal chain</h4>
+                            <p>
+                              {state.remediation.causal_chain.join(' → ')}
+                            </p>
+                          </div>
+                          <div>
+                            <h4>Immediate actions</h4>
+                            <ul>
+                              {state.remediation.immediate_remediation.map(
+                                (a, i) => (
+                                  <li key={i}>{a}</li>
+                                ),
+                              )}
+                            </ul>
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  )}
-                  <table className="compare">
-                    <thead>
-                      <tr>
-                        <th>Hypothesis</th>
-                        <th>Status</th>
-                        <th>Confidence</th>
-                        <th>Support</th>
-                        <th>Against</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {state.comparison.map((r) => (
-                        <tr key={r.hypothesis_id}>
-                          <td>
-                            <code>{r.hypothesis_id}</code> {r.title}
-                          </td>
-                          <td>
-                            <VerdictPill verdict={r.verdict} />
-                          </td>
-                          <td>{r.confidence_band}</td>
-                          <td>{r.support}</td>
-                          <td>{r.contradictions}</td>
+                    )}
+                    <table className="compare">
+                      <thead>
+                        <tr>
+                          <th>Hypothesis</th>
+                          <th>Status</th>
+                          <th>Confidence</th>
+                          <th>Support</th>
+                          <th>Against</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </section>
-              )}
-
-            {advanced && lead && (
-              <AdvancedPanel trial={lead} />
+                      </thead>
+                      <tbody>
+                        {state.comparison.map((r) => (
+                          <tr key={r.hypothesis_id}>
+                            <td>
+                              <code>{r.hypothesis_id}</code> {r.title}
+                            </td>
+                            <td>
+                              <VerdictPill verdict={r.verdict} />
+                            </td>
+                            <td>{r.confidence_band}</td>
+                            <td>{r.support}</td>
+                            <td>{r.contradictions}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </>
+                )}
+              </section>
             )}
+
+            {advanced && lead && <AdvancedPanel trial={lead} />}
           </div>
 
           <aside className="result-rail">
@@ -490,9 +584,7 @@ export function Dashboard({
 
               {lead && (
                 <>
-                  <div className="result-cause">
-                    {lead.hypothesis.title}
-                  </div>
+                  <div className="result-cause">{lead.hypothesis.title}</div>
                   <div className="result-conf">
                     Confidence{' '}
                     <b>
@@ -550,20 +642,9 @@ export function Dashboard({
                       <span>{s}</span>
                     </li>
                   ))}
-                  {state.remediation?.preventive_controls
-                    .slice(0, 2)
-                    .map((s, i) => (
-                      <li key={`p-${i}`}>
-                        <span className="mk next">→</span>
-                        <span>{s}</span>
-                      </li>
-                    ))}
                 </ul>
               </div>
 
-              <button className="btn-primary" type="button">
-                Create Action Items
-              </button>
               <button
                 className="btn-ghost"
                 type="button"
@@ -577,8 +658,8 @@ export function Dashboard({
 
         <footer className="dash-foot">
           <span>
-            All claims are evidence-bound and continuously evaluated. Confidence
-            reflects current available data.
+            All claims are evidence-bound. Tabs show distinct investigation
+            views.
           </span>
           <span>
             {state.model ? `Model ${state.model} · ` : ''}
@@ -587,6 +668,13 @@ export function Dashboard({
         </footer>
       </div>
     </div>
+  )
+}
+
+function filterByLevel(evidence: Evidence[], filter: LevelFilter): Evidence[] {
+  if (filter === 'ALL') return evidence
+  return evidence.filter(
+    (e) => String(e.signal).toUpperCase() === filter,
   )
 }
 

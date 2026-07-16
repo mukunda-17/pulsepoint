@@ -135,6 +135,7 @@ def get_case_preview() -> dict:
             "initial_evidence_count": len(ledger),
             "total_evidence_count": total,
             "evidence_source": "splunk",
+            "anomaly_hints": meta.get("anomaly_hints", []),
         }
 
     return {
@@ -183,7 +184,11 @@ async def run_courtroom() -> AsyncGenerator[Event, None]:
     }
 
     inv = await asyncio.to_thread(
-        investigator_agent.investigate, ledger, topology, meta["summary"]
+        investigator_agent.investigate,
+        ledger,
+        topology,
+        meta["summary"],
+        meta.get("anomaly_hints"),
     )
     anomaly_evidence_ids = [a.evidence_ids for a in inv.anomalies]
 

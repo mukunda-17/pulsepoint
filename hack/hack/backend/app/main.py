@@ -1,19 +1,22 @@
 """FastAPI entrypoint for the Incident Courtroom backend.
 
 Endpoints:
-  GET /api/health  -> basic health + model name + evidence source
-  GET /api/case    -> incident metadata, topology, evidence categories
-  GET /api/run     -> Server-Sent Events stream of the full courtroom run
+  GET /api/health            -> basic health + model name + evidence source
+  GET /api/case              -> incident metadata, topology, evidence categories
+  GET /api/run               -> Server-Sent Events stream of the full courtroom run
+  GET /api/telemetry/status  -> live generator / Splunk mirror status
+  GET /api/telemetry/tail    -> last N lines from the HEC mirror log
 """
 
 from __future__ import annotations
 
 import json
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sse_starlette.sse import EventSourceResponse
 
+from app import telemetry
 from app.llm import model_name
 from app.orchestrator import evidence_source, get_case_preview, run_courtroom
 
@@ -39,6 +42,16 @@ def health():
 @app.get("/api/case")
 def case():
     return get_case_preview()
+
+
+@app.get("/api/telemetry/status")
+def telemetry_status():
+    return telemetry.status()
+
+
+@app.get("/api/telemetry/tail")
+def telemetry_tail(n: int = Query(40, ge=1, le=200)):
+    return {"lines": telemetry.tail_lines(n)}
 
 
 @app.get("/api/run")

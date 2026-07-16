@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import './styles.css'
 import { Dashboard } from './components/Dashboard'
+import { LiveTelemetry } from './components/LiveTelemetry'
 import { useCourtroom } from './useCourtroom'
 import type { IncidentMeta, Topology } from './types'
 
@@ -9,6 +10,8 @@ interface CasePreview {
   topology: Topology
   initial_evidence_count: number
   total_evidence_count: number
+  evidence_source?: string
+  anomaly_hints?: { service: string; level: string; count: number; sample: string }[]
 }
 
 type NavId =
@@ -70,7 +73,7 @@ function OpenCase({
 }) {
   return (
     <div className="open-case">
-      <div className="open-card">
+      <div className="open-card wide">
         <div className="open-logo">⚖</div>
         <h1>Incident Courtroom</h1>
         <p className="tagline">
@@ -78,14 +81,34 @@ function OpenCase({
           and next actions. Adversarial agents stay under the hood.
         </p>
 
+        <LiveTelemetry compact={false} />
+
         {preview && (
           <div className="case-preview">
             <div className="case-head">
               <span className="sev">{preview.incident.severity}</span>
               <code className="inc-id">{preview.incident.id}</code>
+              {preview.evidence_source && (
+                <span className="ds-pill">{preview.evidence_source}</span>
+              )}
             </div>
             <h2>{preview.incident.title}</h2>
             <p>{preview.incident.summary}</p>
+            {preview.anomaly_hints && preview.anomaly_hints.length > 0 && (
+              <div className="hint-clusters">
+                <div className="hint-label">Log clusters (from live generator)</div>
+                <ul>
+                  {preview.anomaly_hints.slice(0, 6).map((h, i) => (
+                    <li key={i}>
+                      <b>
+                        {h.service} {h.level}
+                      </b>{' '}
+                      ×{h.count} — {h.sample}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             <div className="cats">
               {preview.incident.evidence_categories.map((c) => (
                 <span key={c.key} className="cat">
@@ -105,8 +128,8 @@ function OpenCase({
           Start investigation
         </button>
         <p className="hint">
-          First AI pass can take 30–60 seconds. Full analysis may take several
-          minutes as each hypothesis is evaluated.
+          Keep <code>log_generator.py</code> running so Live telemetry updates.
+          First AI pass can take 30–60 seconds.
         </p>
       </div>
     </div>
